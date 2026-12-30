@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+    rm -rf /var/cache/monknux-backup /var/lib/monknux/backup
+    if [ -e /etc/monknux-backup/password ]; then
+        echo "monknux-backup: /etc/monknux-backup was kept. Without its password, the existing backups cannot be opened." >&2
+    fi
+fi

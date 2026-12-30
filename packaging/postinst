@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# The timers stay off until `monknux-backup setup` or `enable`
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi

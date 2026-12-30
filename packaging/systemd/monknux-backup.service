@@ -1,0 +1,17 @@
+[Unit]
+Description=Encrypted off-server backup
+Documentation=https://github.com/monkeyweb-orion/monknux-backup
+ConditionPathExists=/etc/monknux-backup/backup.toml
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The time limit is run_timeout_min in backup.toml
+ExecStart=/usr/libexec/monknux/monknux-backup run --wait
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=idle
+# Slows the backup down instead of stopping it, as MemoryMax would
+MemoryHigh=256M
+UMask=0077

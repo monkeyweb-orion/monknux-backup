@@ -2,6 +2,7 @@
 # Test the package in a Monknux OS image, with systemd: tests/test-image.sh IMAGE.qcow2 PACKAGE.deb S3_PORT
 # S3_PORT is a simulated S3 service on 127.0.0.1 of this computer, such as moto_server.
 # The image is not changed: the virtual machine (amd64) runs on a temporary copy-on-write disk.
+# FOLDERS is the number of folders with 1,000 files each: 50 by default.
 # NO_KVM=1 emulates the processor, with fewer files: slower, but works while another program uses KVM.
 set -euo pipefail
 
@@ -23,10 +24,10 @@ cleanup() {
 trap cleanup EXIT
 if [ -n "${NO_KVM:-}" ]; then
     CPU=(-accel tcg -cpu max -smp 2)
-    FOLDERS=2 BOOT_WAIT=300
+    FOLDERS="${FOLDERS:-2}" BOOT_WAIT=300
 else
     CPU=(-enable-kvm -cpu host -smp 2)
-    FOLDERS=50 BOOT_WAIT=60
+    FOLDERS="${FOLDERS:-50}" BOOT_WAIT=60
 fi
 fail() { echo "ERROR: ${NAME}: $*" >&2; exit 1; }
 
@@ -72,7 +73,7 @@ guest 'sudo cloud-init status --wait >/dev/null' || true
 scp -q "${OPTIONS[@]}" -P "$PORT" "$DEB" monknux@127.0.0.1:/tmp/package.deb
 cat > "$TMP/terminal.py" <<'EOF'
 # Answer the questions of `setup` on a real terminal
-import os, pty, re, sys
+import os, pty, re, sys, termios, time
 answers = [(b"Access key ID", b"TESTKEYID"), (b"Secret access key", b"TESTSECRETKEY"), (b"last 6 characters", None)]
 pid, fd = pty.fork()
 if pid == 0:
@@ -91,6 +92,12 @@ while True:
         _, answer = answers.pop(0)
         if answer is None:
             answer = re.search(rb"Password:\s+([0-9a-f]{64})", everything).group(1)[-6:]
+        else:
+            # The question appears a moment before the terminal stops showing what is typed
+            limit = time.monotonic() + 10
+            while termios.tcgetattr(fd)[3] & termios.ECHO:
+                assert time.monotonic() < limit, "the terminal would show the key"
+                time.sleep(0.01)
         seen = b""
         os.write(fd, answer + b"\n")
 code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])

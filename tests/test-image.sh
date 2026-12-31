@@ -30,6 +30,7 @@ else
     FOLDERS="${FOLDERS:-50}" BOOT_WAIT=60
 fi
 fail() { echo "ERROR: ${NAME}: $*" >&2; exit 1; }
+step() { echo "== [${SECONDS}s] $*"; }
 
 ssh-keygen -q -t ed25519 -N "" -C backup-test -f "$TMP/key"
 mkdir "$TMP/seed"
@@ -62,12 +63,14 @@ OPTIONS=(-i "$TMP/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/nu
     -o ConnectTimeout=3 -o BatchMode=yes)
 guest() { ssh "${OPTIONS[@]}" -p "$PORT" monknux@127.0.0.1 "$@"; }
 
+step "boot"
 for _ in $(seq "$BOOT_WAIT"); do
     kill -0 "$QEMU_PID" 2>/dev/null || fail "the virtual machine stopped"
     if guest true 2>/dev/null; then READY=1; break; fi
     sleep 1
 done
 [ -n "${READY:-}" ] || { tail -n 20 "$TMP/serial.log" >&2; fail "no SSH access after the wait"; }
+step "wait for cloud-init"
 guest 'sudo cloud-init status --wait >/dev/null' || true
 
 scp -q "${OPTIONS[@]}" -P "$PORT" "$DEB" monknux@127.0.0.1:/tmp/package.deb
@@ -106,11 +109,14 @@ print(re.sub(rb"[0-9a-f]{64}", b"<password>", everything).decode())
 sys.exit(code)
 EOF
 scp -q "${OPTIONS[@]}" -P "$PORT" "$TMP/terminal.py" monknux@127.0.0.1:/tmp/terminal.py
+step "test in the guest"
 guest "sudo S3_PORT=$S3_PORT FOLDERS=$FOLDERS bash -s" <<'EOF' || fail "the test in the guest failed"
 set -euo pipefail
 fail() { echo "ERROR: $*" >&2; journalctl -u 'monknux-backup*' -o cat --no-pager | tail -n 20; exit 1; }
+step() { echo "== [guest ${SECONDS}s] $*"; }
 BACKUP=/usr/libexec/monknux/monknux-backup
 UNITS=(monknux-backup.timer monknux-backup-verify.timer)
+step "install"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends /tmp/package.deb > /tmp/apt.log 2>&1 || { cat /tmp/apt.log; fail "install"; }
 systemd-analyze verify "${UNITS[@]}" "${UNITS[@]/.timer/.service}"
@@ -118,6 +124,7 @@ for unit in "${UNITS[@]}"; do
     if systemctl is-enabled -q "$unit" || systemctl is-active -q "$unit"; then fail "$unit is on before the setup"; fi
 done
 
+step "create the files"
 # With KVM: 50,000 files and 900 MB
 python3 - <<'PY'
 import os
@@ -127,11 +134,13 @@ for d in range(int(os.environ["FOLDERS"])):
         with open(f"/srv/tree/{d}/{f}", "wb") as out:
             out.write(os.urandom(18000))
 PY
+step "setup"
 python3 /tmp/terminal.py "$BACKUP" setup --provider custom --endpoint "http://10.0.2.2:$S3_PORT" --bucket vm-test --prefix "$(cat /proc/sys/kernel/random/uuid)" > /tmp/setup.log || { cat /tmp/setup.log; fail "setup"; }
 grep -q "Backups are on" /tmp/setup.log || fail "setup did not finish"
 for unit in "${UNITS[@]}"; do systemctl is-active -q "$unit" || fail "$unit is off after the setup"; done
 systemctl list-timers --no-pager "${UNITS[@]}" | cat
 
+step "backups and verification"
 for unit in monknux-backup monknux-backup monknux-backup-verify; do
     start=$SECONDS
     systemctl start "$unit.service" || fail "$unit"
@@ -142,6 +151,7 @@ done
 if journalctl -b -o cat --no-pager | grep -q TESTSECRETKEY; then fail "the secret key is in the journal"; fi
 monknuxctl config export /tmp/config.tar.gz > /dev/null
 if tar -tzf /tmp/config.tar.gz | grep -q monknux-backup; then fail "config export has the secrets"; fi
+step "purge"
 apt-get purge -y -qq monknux-backup > /tmp/purge.log 2>&1
 grep -q "was kept" /tmp/purge.log || fail "purge message"
 test -z "$(systemctl list-timers --no-legend 'monknux-backup*')" || fail "timers left after purge"

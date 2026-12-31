@@ -29,7 +29,7 @@ It asks for the access key and shows a **recovery kit**, once. Save it outside t
 
 For automation, use `--credentials-file` (in the format of the AWS credentials file), `--password-file`, and `--recovery-saved`.
 
-`monknuxctl backup` will run the same program once Monknux OS `0.5.0` is out. From that version, `monknuxctl doctor` also shows the checks `backup.schedule`, `backup.last_run`, and `backup.restore_test`, without `sudo` and without network.
+From Monknux OS `0.5.0`, `monknuxctl backup` runs the same program, and `monknuxctl doctor` also shows the checks `backup.schedule`, `backup.last_run`, and `backup.restore_test`, without `sudo` and without network.
 
 ## Use
 
@@ -107,12 +107,12 @@ cargo test
 packaging/build-deb.sh amd64        # or arm64; the package goes to dist/
 # Each part in a disposable container: files, timeout, recovery, and databases
 docker run --rm --init -v "$PWD:/src:ro" debian:trixie-slim \
-  /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.0_amd64.deb files
+  /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.1_amd64.deb files
 # The same parts and `access` with MinIO: HTTPS, wrong keys, and a key for a single bucket
 docker build -t backup-minio tests/minio
 docker run --rm --init --network none -e S3_SERVER=minio -v "$PWD:/src:ro" backup-minio \
-  /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.0_amd64.deb access
-tests/test-image.sh IMAGE.qcow2 dist/monknux-backup_0.1.0_amd64.deb S3_PORT   # needs QEMU and a simulated S3 service
+  /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.1_amd64.deb access
+tests/test-image.sh IMAGE.qcow2 dist/monknux-backup_0.1.1_amd64.deb S3_PORT   # needs QEMU and a simulated S3 service
 ```
 
 ## License

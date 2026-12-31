@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
 - From Monknux OS `0.5.0`, `monknuxctl doctor` shows whether the daily backups are on, and the last backup and restore test. Nothing is shown before the setup.
 
 ## [0.1.0] - 2026-12-31

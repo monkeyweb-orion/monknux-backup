@@ -3,6 +3,7 @@
 # S3_PORT is a simulated S3 service on 127.0.0.1 of this computer, such as moto_server.
 # The image is not changed: the virtual machine (amd64) runs on a temporary copy-on-write disk.
 # FOLDERS is the number of folders with 1,000 files each: 50 by default.
+# MONKNUXCTL is a static monknuxctl 0.5.0 or later, to test `monknuxctl doctor` in an older image.
 # NO_KVM=1 emulates the processor, with fewer files: slower, but works while another program uses KVM.
 set -euo pipefail
 
@@ -74,6 +75,7 @@ step "wait for cloud-init"
 guest 'sudo cloud-init status --wait >/dev/null' || true
 
 scp -q "${OPTIONS[@]}" -P "$PORT" "$DEB" monknux@127.0.0.1:/tmp/package.deb
+if [ -n "${MONKNUXCTL:-}" ]; then scp -q "${OPTIONS[@]}" -P "$PORT" "$MONKNUXCTL" monknux@127.0.0.1:/tmp/monknuxctl; fi
 cat > "$TMP/terminal.py" <<'EOF'
 # Answer the questions of `setup` on a real terminal
 import os, pty, re, sys, termios, time
@@ -116,6 +118,22 @@ fail() { echo "ERROR: $*" >&2; journalctl -u 'monknux-backup*' -o cat --no-pager
 step() { echo "== [guest ${SECONDS}s] $*"; }
 BACKUP=/usr/libexec/monknux/monknux-backup
 UNITS=(monknux-backup.timer monknux-backup-verify.timer)
+DOCTOR=/usr/libexec/monknux/doctor.d/backup
+# "ID=status" of each backup check, without root: from the program, and from `monknuxctl doctor` if there is one to test
+doctor() {
+    local got
+    got="$(runuser -u monknux -- env -i PATH=/usr/bin:/bin "$DOCTOR" | python3 -c 'import json, sys
+print(*(c["id"] + "=" + c["status"] for c in json.load(sys.stdin)["checks"]))')"
+    [ "$got" = "$*" ] || fail "doctor checks: \"$got\" instead of \"$*\""
+    [ -e /tmp/monknuxctl ] || return 0
+    # It ends with status 1 if any other check of the image fails
+    runuser -u monknux -- /tmp/monknuxctl doctor --json > /tmp/doctor.json || true
+    got="$(python3 -c 'import json
+checks = json.load(open("/tmp/doctor.json"))["checks"]
+print(*(c["id"].removeprefix("backup.") + "=" + c["status"] for c in checks if c["category"] == "backup"))')"
+    [ "$got" = "$*" ] || fail "monknuxctl doctor: \"$got\" instead of \"$*\""
+    echo "monknuxctl doctor: ${got:-no backup checks}"
+}
 step "install"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends /tmp/package.deb > /tmp/apt.log 2>&1 || { cat /tmp/apt.log; fail "install"; }
@@ -123,6 +141,7 @@ systemd-analyze verify "${UNITS[@]}" "${UNITS[@]/.timer/.service}"
 for unit in "${UNITS[@]}"; do
     if systemctl is-enabled -q "$unit" || systemctl is-active -q "$unit"; then fail "$unit is on before the setup"; fi
 done
+doctor
 
 step "create the files"
 # With KVM: 50,000 files and 900 MB
@@ -148,11 +167,18 @@ for unit in monknux-backup monknux-backup monknux-backup-verify; do
     echo "$unit: $((SECONDS - start)) s"
 done
 "$BACKUP" status || fail "status"
+step "doctor"
+doctor schedule=ok last_run=ok restore_test=ok
+"$BACKUP" disable > /dev/null
+doctor schedule=warn last_run=ok restore_test=ok
+"$BACKUP" enable > /dev/null
+doctor schedule=ok last_run=ok restore_test=ok
 if journalctl -b -o cat --no-pager | grep -q TESTSECRETKEY; then fail "the secret key is in the journal"; fi
 monknuxctl config export /tmp/config.tar.gz > /dev/null
 if tar -tzf /tmp/config.tar.gz | grep -q monknux-backup; then fail "config export has the secrets"; fi
 step "purge"
 apt-get purge -y -qq monknux-backup > /tmp/purge.log 2>&1
+test ! -e "$DOCTOR" || fail "the doctor checks were not removed"
 grep -q "was kept" /tmp/purge.log || fail "purge message"
 test -z "$(systemctl list-timers --no-legend 'monknux-backup*')" || fail "timers left after purge"
 EOF

@@ -26,6 +26,7 @@ trap 'rm -rf "$STAGE"' EXIT
 DOC="$STAGE/usr/share/doc/$PKG"
 install -d "$DOC" "$STAGE/DEBIAN"
 install -Dm755 "$BIN" "$STAGE/usr/libexec/monknux/$PKG"
+install -Dm755 packaging/doctor.d/backup "$STAGE/usr/libexec/monknux/doctor.d/backup"
 install -d "$STAGE/usr/lib/systemd/system"
 install -m644 packaging/systemd/* "$STAGE/usr/lib/systemd/system/"
 install -m644 LICENSE "$DOC/copyright"

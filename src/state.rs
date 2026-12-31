@@ -2,9 +2,10 @@
 //! names of files that restic reported.
 
 use crate::system::{self, ago};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 pub const STATE_DIR: &str = "/var/lib/monknux/backup";
@@ -58,16 +59,30 @@ pub enum Health {
     Failure,
 }
 
+/// Something that needs attention
+pub type Note = (Health, String);
+
 impl State {
+    /// Nothing if there is no file yet
+    pub fn read() -> Result<Option<Self>> {
+        match fs::read(STATE_FILE) {
+            Ok(bytes) => Ok(Some(
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("{STATE_FILE} is damaged"))?,
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("could not read {STATE_FILE}")),
+        }
+    }
+
     /// A missing or damaged file must not stop the backups, so it counts as empty
     pub fn load() -> Self {
-        match fs::read(STATE_FILE) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                eprintln!("Warning: ignoring the damaged {STATE_FILE}: {e}");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+        Self::read()
+            .unwrap_or_else(|e| {
+                eprintln!("Warning: ignoring the last results: {e:#}");
+                None
+            })
+            .unwrap_or_default()
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -79,50 +94,56 @@ impl State {
 
     /// What needs attention, without network access
     pub fn health(&self, now: u64) -> (Health, Vec<String>) {
-        let mut health = Health::Ok;
-        let mut notes = Vec::new();
-        let mut note = |level: Health, text: String| {
-            health = health.max(level);
-            notes.push(text);
-        };
+        let notes = [
+            self.late(now),
+            self.last_result(now),
+            self.restore_test(now),
+        ];
+        let (levels, texts): (Vec<_>, Vec<_>) = notes.into_iter().flatten().unzip();
+        (levels.into_iter().max().unwrap_or(Health::Ok), texts)
+    }
 
+    /// Whether the last complete backup is too old
+    pub fn late(&self, now: u64) -> Option<Note> {
         let since = self.last_success_unix.or(self.configured_unix);
-        let age = now.saturating_sub(since.unwrap_or(now));
-        if age > 2 * DAY {
-            let level = if age > 7 * DAY {
-                Health::Failure
-            } else {
-                Health::Warning
-            };
-            let last = self
-                .last_success_unix
-                .map_or("never".to_string(), |t| ago(t, now));
-            note(level, format!("last complete backup: {last}"));
-        }
-        match self.last_run.as_ref().map(|r| (r.result, r.started_unix)) {
-            Some((Outcome::Failed, _)) => note(Health::Failure, "the last backup failed".into()),
-            Some((Outcome::Partial, _)) => {
-                note(Health::Warning, "the last backup is incomplete".into());
+        let level = match now.saturating_sub(since.unwrap_or(now)) {
+            age if age > 7 * DAY => Health::Failure,
+            age if age > 2 * DAY => Health::Warning,
+            _ => return None,
+        };
+        let last = self
+            .last_success_unix
+            .map_or("never".to_string(), |t| ago(t, now));
+        Some((level, format!("last complete backup: {last}")))
+    }
+
+    /// Whether the last attempt had a problem
+    pub fn last_result(&self, now: u64) -> Option<Note> {
+        let run = self.last_run.as_ref()?;
+        let (level, text) = match run.result {
+            Outcome::Failed => (Health::Failure, "the last backup failed"),
+            Outcome::Partial => (Health::Warning, "the last backup is incomplete"),
+            Outcome::Started if now.saturating_sub(run.started_unix) > DAY => {
+                (Health::Warning, "the last backup was interrupted")
             }
-            Some((Outcome::Started, t)) if now.saturating_sub(t) > DAY => {
-                note(Health::Warning, "the last backup was interrupted".into());
-            }
-            _ => {}
+            _ => return None,
+        };
+        Some((level, text.into()))
+    }
+
+    /// Whether the last restore test failed or is too old
+    pub fn restore_test(&self, now: u64) -> Option<Note> {
+        let last = self.last_verify.as_ref();
+        if last.is_some_and(|v| !v.ok) {
+            return Some((Health::Failure, "the last restore test failed".into()));
         }
-        match &self.last_verify {
-            Some(v) if !v.ok => note(Health::Failure, "the last restore test failed".into()),
-            verify => {
-                let since = verify.as_ref().map(|v| v.finished_unix);
-                let since = since.or(self.configured_unix).unwrap_or(now);
-                if now.saturating_sub(since) > 45 * DAY {
-                    note(
-                        Health::Warning,
-                        "no restore test in the last 45 days".into(),
-                    );
-                }
-            }
-        }
-        (health, notes)
+        let since = last.map(|v| v.finished_unix).or(self.configured_unix);
+        (now.saturating_sub(since.unwrap_or(now)) > 45 * DAY).then(|| {
+            (
+                Health::Warning,
+                "no restore test in the last 45 days".into(),
+            )
+        })
     }
 }
 

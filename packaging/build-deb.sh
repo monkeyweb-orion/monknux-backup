@@ -46,6 +46,9 @@ Description: encrypted off-server backups for Monknux OS
  Daily encrypted backups of files and databases to Cloudflare R2, Amazon S3,
  or compatible storage, with a monthly restore test. Restic does the work.
  .
+ This is a beta, not yet tested against real R2 or S3 buckets. Keep another
+ backup of anything important.
+ .
  Installing it does not turn anything on: run the setup first.
 EOF
 

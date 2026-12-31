@@ -1,8 +1,8 @@
 # Changelog
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-31
 
-First version (beta).
+First version (beta). It is tested with MinIO and a simulated S3 service, and **not yet against real R2 or S3 buckets**. Keep another backup of anything important.
 
 - `setup` creates an encrypted restic repository on Cloudflare R2, Amazon S3, or compatible storage, shows a recovery kit once, and turns on daily backups.
 - `run` backs up folders, the package list, and PostgreSQL and MariaDB dumps, which never touch the disk. Old backups are deleted once a week.

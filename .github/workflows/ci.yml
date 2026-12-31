@@ -73,3 +73,18 @@ jobs:
             echo "::group::${item%%:*}"; cat "${item%%:*}.log"; echo "::endgroup::"
           done
           exit "$failed"
+      - name: Test the package with MinIO, over HTTPS and with restricted keys
+        if: matrix.arch == 'amd64'
+        run: |
+          docker build -q -t backup-minio tests/minio
+          for part in files timeout recovery databases access; do
+            docker run --rm --init --network none -e S3_SERVER=minio -v "$PWD:/src:ro" backup-minio \
+              bash -c "/src/tests/test-backup.sh /src/dist/*.deb $part" > "minio-$part.log" 2>&1 &
+            pids="${pids:-} $part:$!"
+          done
+          failed=0
+          for item in $pids; do
+            wait "${item#*:}" || failed=1
+            echo "::group::${item%%:*}"; cat "minio-${item%%:*}.log"; echo "::endgroup::"
+          done
+          exit "$failed"

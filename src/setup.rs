@@ -9,7 +9,7 @@ use crate::restic::{CACHE_DIR, FILES_TAG, Failure, Restic};
 use crate::run::DATABASES;
 use crate::state::State;
 use crate::system;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -201,17 +201,14 @@ pub fn setup(destination: &Destination, recovery_saved: bool) -> Result<()> {
     let staging = Staging::new(&password, &credentials)?;
     let restic = Restic::with_secrets(&repository, &quick(), &staging.0);
 
-    println!(
-        "Checking the access to {} (up to a minute).",
-        repository.url()
-    );
+    println!("Checking the access to {}.", repository.url());
     match restic.check_access()? {
         // The only answer that allows creating a repository
         Err(Failure::NoRepository) => {}
         Ok(()) | Err(Failure::WrongPassword) => bail!(
             "there is already a repository at this address: use `connect`, or another --prefix"
         ),
-        Err(e) => return Err(e).context("could not reach the storage"),
+        Err(e) => return Err(access_error(e)),
     }
     if !recovery_saved {
         show_recovery_kit(destination, &repository, &password)?;
@@ -252,7 +249,7 @@ pub fn connect(destination: &Destination, host: Option<&str>) -> Result<()> {
     };
     let staging = Staging::new(&password, &credentials)?;
     let restic = Restic::with_secrets(&repository, &quick(), &staging.0);
-    restic.check_access()??;
+    restic.check_access()?.map_err(access_error)?;
 
     if host.is_none() {
         let out = restic.run(&["snapshots", "--json", "--no-lock"])?;
@@ -292,6 +289,16 @@ fn prepare() -> Result<fs::File> {
     }
     system::make_dir(Path::new(CACHE_DIR), 0o700)?;
     Ok(lock)
+}
+
+fn access_error(failure: Failure) -> anyhow::Error {
+    match failure {
+        Failure::Timeout | Failure::Other => anyhow!(
+            "could not open the storage: check the address, the bucket, and the access key. \
+             The bucket must already exist"
+        ),
+        other => other.into(),
+    }
 }
 
 /// Restic retries for many minutes. During the setup, someone is waiting.

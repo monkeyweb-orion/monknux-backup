@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Test the package with restic, a simulated S3 service, and real databases: tests/test-backup.sh FILE.deb PART
 # PART is `files`, `timeout`, `recovery`, or `databases`; the parts do not depend on each other.
+# S3_SERVER=minio uses MinIO instead of the simulator (see tests/minio). `access` always needs it.
 # Changes the system it runs on: use a disposable Debian 13 container, as root.
 set -euo pipefail
 
 DEB="$(realpath "${1:?usage: tests/test-backup.sh FILE.deb files|timeout|recovery|databases}")"
-PART="${2:?usage: tests/test-backup.sh FILE.deb files|timeout|recovery|databases}"
+PART="${2:?usage: tests/test-backup.sh FILE.deb files|timeout|recovery|databases|access}"
 BACKUP=/usr/libexec/monknux/monknux-backup
 STATE=/var/lib/monknux/backup/state.json
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -42,14 +43,25 @@ EOF
 chmod +x /usr/local/bin/systemctl
 hash -r
 
-python3 -c 'from moto.server import main; main(["-H", "127.0.0.1", "-p", "5000"])' > /tmp/s3.log 2>&1 &
+if [ "${S3_SERVER:-moto}" = minio ]; then
+    MINIO_ROOT_USER=TESTKEYID MINIO_ROOT_PASSWORD=TESTSECRETKEY \
+        minio server --quiet --address 127.0.0.1:5000 /tmp/minio > /tmp/s3.log 2>&1 &
+else
+    python3 -c 'from moto.server import main; main(["-H", "127.0.0.1", "-p", "5000"])' > /tmp/s3.log 2>&1 &
+fi
 S3_PID=$!
-trap 'kill "$S3_PID" 2>/dev/null || true' EXIT
+HTTPS_PID=""
+trap 'kill $S3_PID $HTTPS_PID 2>/dev/null || true' EXIT
 for _ in $(seq 100); do
     python3 -c 'import socket; socket.create_connection(("127.0.0.1", 5000), 1)' 2>/dev/null && break
     sleep 0.2
 done
 
+python3 - <<'EOF'
+import boto3
+boto3.client("s3", endpoint_url="http://127.0.0.1:5000", region_name="us-east-1", aws_access_key_id="TESTKEYID",
+             aws_secret_access_key="TESTSECRETKEY").create_bucket(Bucket="bucket")
+EOF
 printf '[default]\naws_access_key_id = TESTKEYID\naws_secret_access_key = TESTSECRETKEY\n' > /root/key
 echo 'a-long-password-for-this-test' > /root/password
 DEST=(--provider custom --endpoint http://127.0.0.1:5000 --bucket bucket --prefix srv1
@@ -203,7 +215,7 @@ test_recovery() {
     python3 - <<'EOF'
 import boto3
 s3 = boto3.client("s3", endpoint_url="http://127.0.0.1:5000", region_name="us-east-1",
-                  aws_access_key_id="x", aws_secret_access_key="x")
+                  aws_access_key_id="TESTKEYID", aws_secret_access_key="TESTSECRETKEY")
 for o in s3.list_objects_v2(Bucket="bucket", Prefix="srv1/data/")["Contents"]:
     body = bytearray(s3.get_object(Bucket="bucket", Key=o["Key"])["Body"].read())
     for i in range(0, len(body), 100):
@@ -284,7 +296,87 @@ EOF
     says "does not have the text that marks its end"
 }
 
+# HTTPS, and a key that only reaches one bucket. Needs S3_SERVER=minio.
+test_access() {
+    local url=https://127.0.0.1:5443
+    # The key of srv1 may only delete the objects that match $1
+    policy() {
+        python3 - "$@" > /tmp/policy.json <<'EOF'
+import json, sys
+def allow(actions, resource):
+    return {"Effect": "Allow", "Action": actions, "Resource": ["arn:aws:s3:::" + resource]}
+statements = [allow(["s3:ListBucket", "s3:GetBucketLocation"], "backup-srv1"),
+              allow(["s3:GetObject", "s3:PutObject"], "backup-srv1/*"),
+              allow(["s3:DeleteObject"], "backup-srv1/" + sys.argv[1])]
+print(json.dumps({"Version": "2012-10-17", "Statement": statements}))
+EOF
+        mc -q admin policy create local srv1 /tmp/policy.json > /dev/null
+    }
+    setup() {
+        "$BACKUP" setup --provider custom --endpoint "$url" --bucket "$1" --prefix srv1 \
+            --credentials-file "$2" --password-file /root/password --recovery-saved
+    }
+    nothing_left() { test ! -e /etc/monknux-backup || fail "a refused setup left files"; }
+
+    step "start MinIO with HTTPS"
+    mkdir /tmp/certs
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=test \
+        -addext subjectAltName=IP:127.0.0.1 -keyout /tmp/certs/private.key -out /tmp/certs/public.crt 2> /dev/null
+    MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=admin-password \
+        minio server --quiet --certs-dir /tmp/certs --address 127.0.0.1:5443 /tmp/minio-https > /tmp/https.log 2>&1 &
+    HTTPS_PID=$!
+    export MC_INSECURE=1
+    for _ in $(seq 50); do mc -q alias set local "$url" admin admin-password > /dev/null 2>&1 && break; sleep 0.2; done
+    mc -q mb local/backup-srv1 local/backup-srv2 > /dev/null
+    policy '*'
+    mc -q admin user add local KEYSRV1 secret-of-srv1 > /dev/null
+    mc -q admin policy attach local srv1 --user KEYSRV1 > /dev/null
+    printf '[default]\naws_access_key_id = KEYSRV1\naws_secret_access_key = secret-of-srv1\n' > /root/key1
+    sed s/secret-of-srv1/wrong-secret/ /root/key1 > /root/key-wrong
+    head -c 40000000 /dev/urandom > /srv/big
+    echo small > /srv/small
+
+    step "refuses an unknown certificate, a wrong key, and the wrong buckets"
+    expect 1 setup backup-srv1 /root/key1
+    says "certificate"
+    nothing_left
+    cp /tmp/certs/public.crt /usr/local/share/ca-certificates/test.crt
+    update-ca-certificates > /dev/null 2>&1
+    expect 1 setup backup-srv1 /root/key-wrong
+    nothing_left
+    expect 1 setup backup-srv2 /root/key1
+    nothing_left
+    printf '[default]\naws_access_key_id = admin\naws_secret_access_key = admin-password\n' > /root/key-admin
+    expect 1 setup backup-srv3 /root/key-admin
+    says "bucket does not exist"
+    if grep -q "retrying" /tmp/out; then fail "the retries of restic are shown"; fi
+    nothing_left
+    test -z "$(mc -q ls --recursive local/backup-srv1 local/backup-srv2)" || fail "a refused setup created objects"
+
+    step "works with a key for one bucket"
+    expect 0 setup backup-srv1 /root/key1
+    expect 0 "$BACKUP" run
+    expect 0 "$BACKUP" verify
+    expect 0 "$BACKUP" restore latest --target /restore/all
+    diff -r /srv /restore/all/srv
+    sed -i 's/"last_prune_unix": [0-9]*/"last_prune_unix": 1/' "$STATE"
+    expect 0 "$BACKUP" run
+    says "Deleting old backups"
+    expect 0 "$BACKUP" verify
+
+    step "a backup only deletes its own locks"
+    policy 'srv1/locks/*'
+    expect 0 "$BACKUP" run
+
+    step "a revoked key fails the run"
+    mc -q admin user disable local KEYSRV1 > /dev/null
+    sed -i 's/^run_timeout_min = .*/run_timeout_min = 1/' /etc/monknux-backup/backup.toml
+    expect 1 "$BACKUP" run
+    expect 1 "$BACKUP" status
+}
+
 case "$PART" in
+    access) test_access ;;
     files) test_files ;;
     timeout) test_timeout ;;
     recovery) test_recovery ;;

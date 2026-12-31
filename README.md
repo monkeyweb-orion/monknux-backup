@@ -2,7 +2,7 @@
 
 Encrypted off-server backups for [Monknux OS](https://monknux.monkey.eng.br): folders and databases, every day, to Cloudflare R2, Amazon S3, or compatible storage, with a restore test every month. [restic](https://restic.net) does the work; this package sets it up, schedules it, and checks it.
 
-> **Status:** `0.1` is a beta. It is tested against a simulated S3 service, and **not yet against real R2 or S3 buckets**. Keep another backup of anything important.
+> **Status:** `0.1` is a beta. It is tested with MinIO and a simulated S3 service, and **not yet against real R2 or S3 buckets**. Keep another backup of anything important.
 
 ## Install
 
@@ -108,6 +108,10 @@ packaging/build-deb.sh amd64        # or arm64; the package goes to dist/
 # Each part in a disposable container: files, timeout, recovery, and databases
 docker run --rm --init -v "$PWD:/src:ro" debian:trixie-slim \
   /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.0_amd64.deb files
+# The same parts and `access` with MinIO: HTTPS, wrong keys, and a key for a single bucket
+docker build -t backup-minio tests/minio
+docker run --rm --init --network none -e S3_SERVER=minio -v "$PWD:/src:ro" backup-minio \
+  /src/tests/test-backup.sh /src/dist/monknux-backup_0.1.0_amd64.deb access
 tests/test-image.sh IMAGE.qcow2 dist/monknux-backup_0.1.0_amd64.deb S3_PORT   # needs QEMU and a simulated S3 service
 ```
 

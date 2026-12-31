@@ -9,6 +9,7 @@ DEB="$(realpath "${1:?usage: tests/test-backup.sh FILE.deb files|timeout|recover
 PART="${2:?usage: tests/test-backup.sh FILE.deb files|timeout|recovery|databases|access}"
 BACKUP=/usr/libexec/monknux/monknux-backup
 STATE=/var/lib/monknux/backup/state.json
+DOCTOR=/usr/libexec/monknux/doctor.d/backup
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo "== [${SECONDS}s] $*"; }
 # Run a command that must end with this status; its output goes to /tmp/out
@@ -19,6 +20,16 @@ expect() {
     [ "$got" = "$want" ] || { cat /tmp/out >&2; fail "exit status $got instead of $want: $*"; }
 }
 says() { grep -qF -- "$1" /tmp/out || { cat /tmp/out >&2; fail "missing in the output: $1"; }; }
+# "ID=status" of each check for `monknuxctl doctor`, which runs the program without root and almost without environment
+doctor() {
+    expect 0 env -i PATH=/usr/local/bin:/usr/bin:/bin setpriv --reuid=65534 --regid=65534 --clear-groups "$DOCTOR"
+    local got
+    got="$(python3 -c 'import json, sys
+d = json.load(sys.stdin)
+assert d["schema_version"] == 1
+print(*(c["id"] + "=" + c["status"] for c in d["checks"]))' < /tmp/out)"
+    [ "$got" = "$*" ] || { cat /tmp/out >&2; fail "doctor checks: \"$got\" instead of \"$*\""; }
+}
 
 export DEBIAN_FRONTEND=noninteractive
 PACKAGES=(restic ca-certificates python3-moto python3-flask python3-flask-cors)
@@ -73,6 +84,8 @@ test_files() {
     step "before the setup"
     expect 2 "$BACKUP" status
     expect 2 "$BACKUP" run
+    doctor
+    test ! -e /var/lib/monknux/backup || fail "the doctor checks created files"
     expect 1 "$BACKUP" setup "${DEST[@]}"          # without --recovery-saved
     test ! -e /etc/monknux-backup || fail "a refused setup left files"
 
@@ -118,6 +131,7 @@ assert s[1]["summary"]["files_unmodified"] > 300'
     test "$(stat -c %a "$STATE")" = 644 || fail "mode of the state"
     expect 0 setpriv --reuid=65534 --regid=65534 --clear-groups "$BACKUP" status --json
     says '"health": "ok"'
+    doctor schedule=ok last_run=ok restore_test=ok
     expect 1 setpriv --reuid=65534 --regid=65534 --clear-groups "$BACKUP" list
     says "must run as root"
     expect 0 "$BACKUP" list --json
@@ -143,6 +157,11 @@ assert s[1]["summary"]["files_unmodified"] > 300'
     expect 3 "$BACKUP" run
     says "/srv does not exist"
     expect 3 "$BACKUP" status
+    doctor schedule=ok last_run=warn restore_test=ok
+    cp "$STATE" /tmp/state.json
+    echo damaged > "$STATE"
+    doctor last_run=warn
+    cp /tmp/state.json "$STATE"
     mv /srv.away /srv
     expect 0 "$BACKUP" run
 
@@ -208,6 +227,7 @@ test_recovery() {
     says "choose a server with --host"
     expect 0 "$BACKUP" connect "${DEST[@]}" --host "$(hostname)"
     if grep -q '^enable' /tmp/systemctl.log; then fail "connect must not turn the backups on"; fi
+    doctor schedule=warn last_run=ok restore_test=ok
     expect 0 "$BACKUP" restore latest --target /restore/new
     diff -r /srv /restore/new/srv
 
@@ -227,10 +247,11 @@ EOF
     says "FAILED: files"
     expect 1 "$BACKUP" status
     says "restore test failed"
+    doctor schedule=warn last_run=ok restore_test=fail
 
     step "remove and purge"
     dpkg -r monknux-backup > /dev/null
-    test ! -e "$BACKUP" || fail "the program was not removed"
+    test ! -e "$BACKUP" && test ! -e "$DOCTOR" || fail "the program was not removed"
     dpkg -P monknux-backup > /tmp/out 2>&1
     says "was kept"
     test -e /etc/monknux-backup/password || fail "purge deleted the password"

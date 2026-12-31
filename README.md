@@ -29,7 +29,7 @@ It asks for the access key and shows a **recovery kit**, once. Save it outside t
 
 For automation, use `--credentials-file` (in the format of the AWS credentials file), `--password-file`, and `--recovery-saved`.
 
-`monknuxctl backup` will run the same program once Monknux OS `0.5.0` is out.
+`monknuxctl backup` will run the same program once Monknux OS `0.5.0` is out. From that version, `monknuxctl doctor` also shows the checks `backup.schedule`, `backup.last_run`, and `backup.restore_test`, without `sudo` and without network.
 
 ## Use
 

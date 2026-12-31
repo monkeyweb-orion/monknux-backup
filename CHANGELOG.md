@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- From Monknux OS `0.5.0`, `monknuxctl doctor` shows whether the daily backups are on, and the last backup and restore test. Nothing is shown before the setup.
+
 ## [0.1.0] - 2026-12-31
 
 First version (beta). It is tested with MinIO and a simulated S3 service, and **not yet against real R2 or S3 buckets**. Keep another backup of anything important.

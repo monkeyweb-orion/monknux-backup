@@ -1,4 +1,5 @@
 mod config;
+mod doctor;
 mod restic;
 mod restore;
 mod run;
@@ -64,6 +65,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the checks for `monknuxctl doctor`
+    #[command(hide = true)]
+    DoctorChecks,
     /// List the backups
     List {
         #[arg(long)]
@@ -110,8 +114,15 @@ fn main() -> ExitCode {
 }
 
 fn execute(command: Command) -> Result<u8> {
-    if let Command::Status { json } = command {
-        return status(json);
+    match command {
+        Command::Status { json } => return status(json),
+        Command::DoctorChecks => {
+            let enabled = system::timers_enabled();
+            let output = doctor::checks(State::read(), enabled, system::now_unix());
+            print(&(serde_json::to_string_pretty(&output)? + "\n"))?;
+            return Ok(0);
+        }
+        _ => {}
     }
     system::require_root()?;
     match command {
@@ -127,7 +138,7 @@ fn execute(command: Command) -> Result<u8> {
                 Outcome::Started | Outcome::Failed => 1,
             });
         }
-        Command::Status { .. } => unreachable!("handled above"),
+        Command::Status { .. } | Command::DoctorChecks => unreachable!("handled above"),
         Command::List { json } => print(&restore::list(json)?)?,
         Command::Verify { wait } => {
             if !verify::verify(wait)? {

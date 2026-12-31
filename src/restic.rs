@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const CACHE_DIR: &str = "/var/cache/monknux-backup";
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(25);
 pub const FILES_TAG: &str = "monknux-files";
 
 /// The tag of the snapshots of a dump
@@ -211,9 +212,17 @@ impl Restic {
     }
 
     /// Whether the repository exists and the password opens it. Never creates it.
+    ///
+    /// Restic keeps trying for many minutes, even if the bucket does not exist or the key is
+    /// wrong. Here, someone is waiting for the answer.
     pub fn check_access(&self) -> Result<Result<(), Failure>> {
+        let quick = Self {
+            env: self.env.clone(),
+            options: self.options.clone(),
+            deadline: self.deadline.min(Instant::now() + ACCESS_TIMEOUT),
+        };
         let (sender, messages) = mpsc::channel();
-        let (_, result) = self.stream_messages(
+        let (_, result) = quick.stream_messages(
             &["cat", "config", "--json"],
             |stdout| Ok(std::io::copy(stdout, &mut std::io::sink())?),
             move |text| {
@@ -222,12 +231,30 @@ impl Restic {
         )?;
         // The other failures say everything, and a missing repository is what `setup` expects
         if let Err(Failure::Other | Failure::Timeout) = result {
-            for text in messages {
+            for text in causes(messages) {
                 eprintln!("restic: {text}");
             }
         }
         Ok(result)
     }
+}
+
+/// The distinct reasons in the messages of restic, without its retries and its interruption
+fn causes(messages: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut causes = Vec::new();
+    for message in messages {
+        if message.starts_with("signal ") || message.contains("context canceled") {
+            continue;
+        }
+        let cause = match message.split_once(", retrying after ") {
+            Some((_, rest)) => rest.split_once(": ").map_or(rest, |(_, cause)| cause),
+            None => &message,
+        };
+        if !causes.iter().any(|c| c == cause) {
+            causes.push(cause.to_string());
+        }
+    }
+    causes
 }
 
 /// Restic reports errors as JSON: keep the message only
@@ -338,6 +365,26 @@ mod tests {
         assert_eq!(Failure::from_code(Some(10)), Failure::NoRepository);
         assert_eq!(Failure::from_code(Some(124)), Failure::Timeout);
         assert_eq!(Failure::from_code(None), Failure::Other);
+    }
+
+    #[test]
+    fn shows_each_cause_once() {
+        let retry = |time: &str| {
+            format!(
+                "Stat(<config/>) returned error, retrying after {time}: Stat: The specified bucket does not exist"
+            )
+        };
+        let messages = [
+            retry("1.15s"),
+            retry("1m9.2s"),
+            "signal interrupt received, cleaning up".into(),
+            "Fatal: unable to open config file: context canceled\nIs there a repository?".into(),
+        ];
+        assert_eq!(
+            causes(messages),
+            ["Stat: The specified bucket does not exist"]
+        );
+        assert_eq!(causes(["Fatal: other".to_string()]), ["Fatal: other"]);
     }
 
     #[test]
